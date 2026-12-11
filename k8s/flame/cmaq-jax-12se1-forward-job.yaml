@@ -1,0 +1,74 @@
+# CMAQ-JAX 12SE1 48 h forward run on one FLAME GPU, preemption-safe.
+# Translation of the Slurm recipe in docs/USER_GUIDE.md section 3A to a Kubernetes Job
+# admitted by Kueue. See docs/FLAME.md for the full workflow.
+#
+# Fill in every <...> before `kubectl apply -f`. Items marked GUESS are not in FLAME's
+# public docs; confirm them with `kubectl get localqueues -n <workspace>` and
+# `kubectl get resourceflavor gh200 -o yaml` (its spec.nodeLabels).
+#
+# Preemption: when Kueue reclaims borrowed GPUs it suspends this Job and deletes the
+# pod (SIGTERM, then SIGKILL after terminationGracePeriodSeconds). The runner finishes
+# the hour in flight, writes restart_hour_NNNN.npz, and exits 143. When Kueue
+# re-admits the Job, the identical command starts again and --auto-resume continues
+# from the newest restart file in output_dir. A third start after completion exits 0.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cmaq-jax-12se1-fwd
+  namespace: <workspace>                        # your FLAME workspace namespace
+  labels:
+    kueue.x-k8s.io/queue-name: <local-queue>    # GUESS: name from `kubectl get localqueues`
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 604800               # keep the finished Job 7 d (FLAME default 14 d)
+  podFailurePolicy:
+    rules:
+      # Node drain / eviction: do not count against backoffLimit.
+      - action: Ignore
+        onPodConditions:
+          - type: DisruptionTarget
+      # Our own clean preemption exit (128 + SIGTERM).
+      - action: Ignore
+        onExitCodes:
+          containerName: cmaq-jax
+          operator: In
+          values: [143]
+  template:
+    spec:
+      restartPolicy: Never                      # required by podFailurePolicy
+      # Must exceed one simulated hour + one restart write. ~28 s/h on H100 fp64 per
+      # the repo's config notes; GH200 timing unmeasured. FLAME may cap this (GUESS).
+      terminationGracePeriodSeconds: 600
+      # GUESS: pin to GH200 if Kueue would otherwise pick another flavor. Use the
+      # label key/value from `kubectl get resourceflavor gh200 -o yaml`.
+      # nodeSelector:
+      #   <gpu-type-label-key>: gh200
+      containers:
+        - name: cmaq-jax
+          image: registry.flamecluster.io/<workspace>/cmaq-jax-image:<tag>
+          workingDir: /workspace/cmaq-jax       # config's ./data and ./outputs resolve here
+          command: ["cmaq-jax-python"]
+          args:
+            - /opt/cmaq-jax/src/scripts/run_12se1_gpu.py
+            - --config
+            - /opt/cmaq-jax/src/configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+            - --auto-resume
+            - --restart-every
+            - "1"
+            - --cache-dir
+            - /workspace/cmaq-jax/xla_cache
+          env:
+            - name: XLA_PYTHON_CLIENT_PREALLOCATE
+              value: "false"
+            - name: JAX_PLATFORMS
+              value: cuda                       # fail fast instead of silently running on CPU
+          resources:
+            requests:
+              cpu: "8"
+              memory: 64Gi
+              nvidia.com/gpu: 1
+            limits:
+              memory: 64Gi
+              nvidia.com/gpu: 1
+      # /workspace and /home/ubuntu are attached automatically to Jobs on FLAME
+      # (docs.flamecluster.io/reference/storage); no volumes block needed.

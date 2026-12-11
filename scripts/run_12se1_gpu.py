@@ -27,6 +27,7 @@ import argparse
 import dataclasses
 import json
 from pathlib import Path
+import sys
 import time
 from typing import Sequence
 
@@ -65,6 +66,7 @@ from cmaq_jax.mechanisms import (
     normalize_mechanism_name,
 )
 from cmaq_jax.phot_data import load_csqy_data, load_optics_data
+from cmaq_jax.preemption import PreemptionGuard, atomic_save, find_resume_point
 from cmaq_jax.solvers.ros3 import ROS3Config
 
 
@@ -756,6 +758,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--resume-from", type=Path, default=None, help="Optional float64 restart .npz checkpoint to resume from.")
     p.add_argument(
+        "--auto-resume",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Forward mode: resume from the newest complete restart_hour_NNNN.npz in --output-dir "
+            "inside [start_hour, start_hour + hours], and exit 0 at once if the final one exists. "
+            "Adjoint/HVP modes: equivalent to --resume (requires --checkpoint-dir). "
+            "Use for preemptible (Kueue) or walltime-limited jobs that are resubmitted unchanged."
+        ),
+    )
+    p.add_argument(
+        "--preempt-exit-code",
+        type=int,
+        default=143,
+        help=(
+            "Forward mode: on SIGTERM, finish the current hour, write a restart checkpoint, "
+            "and exit with this code (default: 143 = 128 + SIGTERM)."
+        ),
+    )
+    p.add_argument(
         "--save-forward-checkpoints",
         type=Path,
         default=None,
@@ -1013,6 +1035,57 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         prefetch=(not args.no_prefetch),
     )
     grid: Grid3D = loader.grid
+    n_avail = len(loader)
+
+    auto_resumed_from: Path | None = None
+    # --restart-every cadence counts from the originally requested start hour, so an
+    # auto-resumed segment keeps writing checkpoints at the same absolute hours.
+    restart_cadence_origin = int(args.start_hour)
+    if args.auto_resume:
+        if args.mode == "forward":
+            if args.resume_from is not None:
+                print(
+                    f"Auto-resume: explicit --resume-from {args.resume_from} given; not scanning.",
+                    flush=True,
+                )
+            else:
+                end_hour = min(args.start_hour + args.hours, n_avail)
+                found = find_resume_point(
+                    out_dir,
+                    args.start_hour,
+                    end_hour,
+                    log=lambda m: print(m, flush=True),
+                )
+                if found is not None:
+                    resume_hour, resume_path = found
+                    if resume_hour >= end_hour:
+                        print(
+                            f"Auto-resume: {resume_path.name} marks hour {end_hour}; "
+                            "run already complete, nothing to do.",
+                            flush=True,
+                        )
+                        return {"status": "already_complete", "restart": str(resume_path)}
+                    print(
+                        f"Auto-resume: resuming from {resume_path} "
+                        f"(hours {resume_hour}..{end_hour - 1}).",
+                        flush=True,
+                    )
+                    args.hours = end_hour - resume_hour
+                    args.start_hour = resume_hour
+                    args.resume_from = resume_path
+                    auto_resumed_from = resume_path
+                else:
+                    print("Auto-resume: no restart checkpoint found; starting fresh.", flush=True)
+        elif args.mode in ("adjoint", "hvp"):
+            if args.checkpoint_dir is None:
+                raise ValueError("--auto-resume in adjoint/hvp mode requires --checkpoint-dir.")
+            args.resume = True
+        else:
+            raise ValueError(
+                f"--auto-resume is not supported for --mode {args.mode} "
+                "(no on-disk checkpoints in ddm/hddm)."
+            )
+
     ic_start_hour_mismatch = (args.start_hour > 0) and (args.resume_from is None)
     if ic_start_hour_mismatch:
         print(
@@ -1030,7 +1103,6 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
     if args.disable_aero:
         state0 = dataclasses.replace(state0, aero=None, nr_conc=None, aero_ddep=None, nr_ddep=None)
 
-    n_avail = len(loader)
     if args.start_hour < 0 or args.start_hour >= n_avail:
         raise ValueError(f"--start-hour {args.start_hour} out of range [0, {n_avail - 1}].")
     n_hours = min(args.hours, n_avail - args.start_hour)
@@ -1272,6 +1344,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
         "aqchem_smooth_ph": bool(aqchem_smooth_ph),
         "volinorg_stop_grad_coarse_rev": bool(volinorg_stop_grad_coarse_rev),
         "chunking": {"chem": chem_chunk, "aero_z": aero_chunk, "phot_y": phot_chunk, "cld_y": cld_chunk},
+        "resume_from": str(args.resume_from) if args.resume_from is not None else None,
+        "auto_resumed": auto_resumed_from is not None,
     }
 
     if args.mode == "forward":
@@ -1307,101 +1381,117 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
 
         t_run_start = time.perf_counter()
         met_curr = _strip_disabled_met(met_peek)
-        for offset in range(n_hours):
-            h = args.start_hour + offset
-            met_next = _strip_disabled_met(loader.load_hour(h + 1)) if (h + 1) < n_avail else met_curr
+        guard = PreemptionGuard()
+        preempted_at: int | None = None
+        with guard:
+            for offset in range(n_hours):
+                h = args.start_hour + offset
+                met_next = _strip_disabled_met(loader.load_hour(h + 1)) if (h + 1) < n_avail else met_curr
 
-            t0 = time.perf_counter()
-            hr_out = step_hour_jit(state, met_curr, met_next)
-            jax.block_until_ready(hr_out.state_end.conc)
-            elapsed = time.perf_counter() - t0
-            if offset == 0:
-                cold_compile_and_h0 = elapsed
-            hour_times.append(elapsed)
+                t0 = time.perf_counter()
+                hr_out = step_hour_jit(state, met_curr, met_next)
+                jax.block_until_ready(hr_out.state_end.conc)
+                elapsed = time.perf_counter() - t0
+                if offset == 0:
+                    cold_compile_and_h0 = elapsed
+                hour_times.append(elapsed)
 
-            state = hr_out.state_end
-            if fwd_ckpt_dir is not None:
-                _save_state3d_npz_atomic(
-                    fwd_ckpt_dir / f"fwd_state_h{offset + 1:04d}.npz", state
+                state = hr_out.state_end
+                if fwd_ckpt_dir is not None:
+                    _save_state3d_npz_atomic(
+                        fwd_ckpt_dir / f"fwd_state_h{offset + 1:04d}.npz", state
+                    )
+                aelmo = (
+                    compute_aelmo(aero_table, hr_out.aero_aconc)
+                    if hr_out.aero_aconc is not None
+                    else None
                 )
-            aelmo = (
-                compute_aelmo(aero_table, hr_out.aero_aconc)
-                if hr_out.aero_aconc is not None
-                else None
-            )
-            out_npz = out_dir / f"aconc_aelmo_hour_{h:04d}.npz"
-            save_aconc_and_aelmo_npz(
-                out_npz,
-                gas_aconc=hr_out.aconc,
-                nr_aconc=hr_out.nr_aconc,
-                aelmo=aelmo,
-                ddep=hr_out.ddep_hour,
-                nr_ddep=hr_out.nr_ddep_hour,
-                aero_ddep=hr_out.aero_ddep_hour,
-                wdep=hr_out.wdep_hour,
-                nr_wdep=hr_out.nr_wdep_hour,
-                aero_wdep=hr_out.aero_wdep_hour,
-                hp_wdep=hr_out.hp_wdep_hour,
-                nh3_bidi_emis=hr_out.nh3_bidi_emis_hour,
-                nh3_bidi_emis_ag=hr_out.nh3_bidi_emis_ag_hour,
-                nh3_bidi_emis_bio=hr_out.nh3_bidi_emis_bio_hour,
-                gas_species=model.mech.species,
-                nr_species=aero_map.nr_names,
-            )
+                out_npz = out_dir / f"aconc_aelmo_hour_{h:04d}.npz"
+                save_aconc_and_aelmo_npz(
+                    out_npz,
+                    gas_aconc=hr_out.aconc,
+                    nr_aconc=hr_out.nr_aconc,
+                    aelmo=aelmo,
+                    ddep=hr_out.ddep_hour,
+                    nr_ddep=hr_out.nr_ddep_hour,
+                    aero_ddep=hr_out.aero_ddep_hour,
+                    wdep=hr_out.wdep_hour,
+                    nr_wdep=hr_out.nr_wdep_hour,
+                    aero_wdep=hr_out.aero_wdep_hour,
+                    hp_wdep=hr_out.hp_wdep_hour,
+                    nh3_bidi_emis=hr_out.nh3_bidi_emis_hour,
+                    nh3_bidi_emis_ag=hr_out.nh3_bidi_emis_ag_hour,
+                    nh3_bidi_emis_bio=hr_out.nh3_bidi_emis_bio_hour,
+                    gas_species=model.mech.species,
+                    nr_species=aero_map.nr_names,
+                )
 
-            o3_ppb = float(jnp.mean(hr_out.aconc[0, :, :, o3_idx]) * 1.0e3)
-            pm25_ug = float(jnp.mean(aelmo["PM25_TOT"][0])) if aelmo is not None else 0.0
-            vram_gb = _peak_vram_gb()
-            ros3_unfin_h = 0
-            ros3_short_h = 0.0
-            ros3_steps_h = 0
-            if hr_out.ros3_diag is not None:
-                ros3_unfin_h = int(hr_out.ros3_diag.unfinished_cells)
-                ros3_short_h = float(hr_out.ros3_diag.max_shortfall_s)
-                ros3_steps_h = int(hr_out.ros3_diag.max_steps_used)
-                ros3_unfinished_total += ros3_unfin_h
-                ros3_max_shortfall_s_all = max(ros3_max_shortfall_s_all, ros3_short_h)
-                ros3_max_steps_all = max(ros3_max_steps_all, ros3_steps_h)
-            hourly_diag.append(
-                {
-                    "hour": float(h),
-                    "wall_s": elapsed,
-                    "o3_sfc_ppb": o3_ppb,
-                    "pm25_sfc_ugm3": pm25_ug,
-                    "ros3_unfinished_cells": ros3_unfin_h,
-                    "ros3_max_shortfall_s": ros3_short_h,
-                    "ros3_max_steps_used": ros3_steps_h,
-                }
-            )
-            vram_str = f" | peak_vram={vram_gb:.2f} GB" if vram_gb is not None else ""
-            ros3_str = (
-                f" | WARNING: ros3_unfinished={ros3_unfin_h} (max_shortfall={ros3_short_h:.2f}s)"
-                if ros3_unfin_h > 0
-                else ""
-            )
-            print(
-                f"[Hour {h:04d}] wall={elapsed:6.2f}s | sfc O3={o3_ppb:6.2f} ppb | "
-                f"sfc PM2.5={pm25_ug:6.2f} ug/m3{vram_str}{ros3_str}",
-                flush=True,
-            )
+                o3_ppb = float(jnp.mean(hr_out.aconc[0, :, :, o3_idx]) * 1.0e3)
+                pm25_ug = float(jnp.mean(aelmo["PM25_TOT"][0])) if aelmo is not None else 0.0
+                vram_gb = _peak_vram_gb()
+                ros3_unfin_h = 0
+                ros3_short_h = 0.0
+                ros3_steps_h = 0
+                if hr_out.ros3_diag is not None:
+                    ros3_unfin_h = int(hr_out.ros3_diag.unfinished_cells)
+                    ros3_short_h = float(hr_out.ros3_diag.max_shortfall_s)
+                    ros3_steps_h = int(hr_out.ros3_diag.max_steps_used)
+                    ros3_unfinished_total += ros3_unfin_h
+                    ros3_max_shortfall_s_all = max(ros3_max_shortfall_s_all, ros3_short_h)
+                    ros3_max_steps_all = max(ros3_max_steps_all, ros3_steps_h)
+                hourly_diag.append(
+                    {
+                        "hour": float(h),
+                        "wall_s": elapsed,
+                        "o3_sfc_ppb": o3_ppb,
+                        "pm25_sfc_ugm3": pm25_ug,
+                        "ros3_unfinished_cells": ros3_unfin_h,
+                        "ros3_max_shortfall_s": ros3_short_h,
+                        "ros3_max_steps_used": ros3_steps_h,
+                    }
+                )
+                vram_str = f" | peak_vram={vram_gb:.2f} GB" if vram_gb is not None else ""
+                ros3_str = (
+                    f" | WARNING: ros3_unfinished={ros3_unfin_h} (max_shortfall={ros3_short_h:.2f}s)"
+                    if ros3_unfin_h > 0
+                    else ""
+                )
+                print(
+                    f"[Hour {h:04d}] wall={elapsed:6.2f}s | sfc O3={o3_ppb:6.2f} ppb | "
+                    f"sfc PM2.5={pm25_ug:6.2f} ug/m3{vram_str}{ros3_str}",
+                    flush=True,
+                )
 
-            # Write exact float64 restart checkpoint every --restart-every hours, at --restart-hours, and at final hour
-            done_hours = offset + 1
-            if (
-                (args.restart_every > 0 and done_hours % args.restart_every == 0)
-                or ((h + 1) in explicit_restart_hours)
-                or (done_hours == n_hours)
-            ):
-                ckpt_path = out_dir / f"restart_hour_{h + 1:04d}.npz"
-                save_init_state_bundle(ckpt_path, state, dtype=np.float64)
-                print(f"  -> Saved float64 restart checkpoint: {ckpt_path}", flush=True)
+                # Write exact float64 restart checkpoint every --restart-every hours, at --restart-hours, and at final hour
+                # (also on SIGTERM, so a preempted job loses at most the hour in flight)
+                done_hours = offset + 1
+                if (
+                    (
+                        args.restart_every > 0
+                        and (h + 1 - restart_cadence_origin) % args.restart_every == 0
+                    )
+                    or ((h + 1) in explicit_restart_hours)
+                    or (done_hours == n_hours)
+                    or guard.requested
+                ):
+                    ckpt_path = out_dir / f"restart_hour_{h + 1:04d}.npz"
+                    atomic_save(
+                        ckpt_path,
+                        lambda tmp, st=state: save_init_state_bundle(tmp, st, dtype=np.float64),
+                    )
+                    print(f"  -> Saved float64 restart checkpoint: {ckpt_path}", flush=True)
 
-            met_curr = met_next
+                met_curr = met_next
+                if guard.requested and done_hours < n_hours:
+                    preempted_at = h + 1
+                    break
 
         total_wall = time.perf_counter() - t_run_start
         warm_times = hour_times[1:] if len(hour_times) > 1 else hour_times
         summary.update(
             {
+                "status": "preempted" if preempted_at is not None else "complete",
+                "hours_completed": len(hour_times),
                 "cold_compile_plus_h0_s": cold_compile_and_h0,
                 "mean_warm_hour_s": float(np.mean(warm_times)),
                 "total_wall_s": total_wall,
@@ -1418,6 +1508,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object]:
             }
         )
         (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2))
+        if preempted_at is not None:
+            print(
+                f"\nPreempted: checkpointed at hour {preempted_at} after {len(hour_times)} hour(s); "
+                f"exiting with code {args.preempt_exit_code}. Relaunch with --auto-resume to continue.",
+                flush=True,
+            )
+            sys.exit(args.preempt_exit_code)
         print(
             f"\nForward complete: total={total_wall:.2f}s, "
             f"mean warm hour={summary['mean_warm_hour_s']:.2f}s, "

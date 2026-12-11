@@ -1,0 +1,46 @@
+# Run the cmaq-jax pytest suite on one FLAME GPU (project rule: tests run on GPUs only).
+# The image carries upstream EPA CMAQ v6.0 sources at /opt/cmaq-jax/src/external/CMAQ,
+# so the Fortran-parity tests run instead of skipping. Fill in <...>; see the
+# GUESS notes in cmaq-jax-12se1-forward-job.yaml.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cmaq-jax-gpu-tests
+  namespace: <workspace>
+  labels:
+    kueue.x-k8s.io/queue-name: <local-queue>
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 604800
+  template:
+    spec:
+      restartPolicy: Never
+      # nodeSelector:
+      #   <gpu-type-label-key>: gh200
+      containers:
+        - name: tests
+          image: registry.flamecluster.io/<workspace>/cmaq-jax-image:<tag>
+          workingDir: /opt/cmaq-jax/src
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              cat /opt/cmaq-jax/BUILD_INFO
+              nvidia-smi
+              cmaq-jax-python -c "import jax; print(jax.devices()); assert jax.devices()[0].platform == 'gpu'"
+              mkdir -p /workspace/cmaq-jax/test-logs
+              log=/workspace/cmaq-jax/test-logs/pytest_$(date +%Y%m%dT%H%M%S)_$(uname -m).log
+              cmaq-jax-python -m pytest -p no:cacheprovider -ra --durations=25 tests 2>&1 | tee "$log"
+          env:
+            - name: XLA_PYTHON_CLIENT_PREALLOCATE
+              value: "false"
+            - name: JAX_PLATFORMS
+              value: cuda
+          resources:
+            requests:
+              cpu: "8"
+              memory: 64Gi
+              nvidia.com/gpu: 1
+            limits:
+              memory: 64Gi
+              nvidia.com/gpu: 1

@@ -1,0 +1,34 @@
+# Download the EPA CMAQ v6.0 12SE1 benchmark (cb6r5_ae7_aq) to /workspace and build
+# the hourly .npz bundle. CPU only, no GPU request. GUESS: whether FLAME's Kueue
+# admits CPU-only Jobs from your queue; if not, run the same two commands from a
+# JupyterHub terminal (see docs/FLAME.md).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cmaq-jax-12se1-prep
+  namespace: <workspace>
+  labels:
+    kueue.x-k8s.io/queue-name: <local-queue>
+spec:
+  backoffLimit: 2                               # download script is restartable (aws s3 sync)
+  ttlSecondsAfterFinished: 604800
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: prep
+          image: registry.flamecluster.io/<workspace>/cmaq-jax-image:<tag>
+          workingDir: /workspace/cmaq-jax
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              sh /opt/cmaq-jax/src/scripts/flame/download_12se1.sh /workspace/cmaq-jax/data
+              JAX_PLATFORMS=cpu cmaq-jax-python /opt/cmaq-jax/src/scripts/preprocess_12se1.py \
+                --config /opt/cmaq-jax/src/configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+          resources:
+            requests:
+              cpu: "8"
+              memory: 64Gi                      # GUESS: preprocessing peak memory unmeasured
+            limits:
+              memory: 64Gi

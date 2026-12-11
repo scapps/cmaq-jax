@@ -21,9 +21,11 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 
 import netCDF4
 import numpy as np
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -326,6 +328,41 @@ def test_step5_cli_preprocess_and_gpu_runner_all_modes(tmp_path: Path) -> None:
     ) as resm:
         np.testing.assert_allclose(resm["gas_aconc"], orig["gas_aconc"], rtol=1e-7, atol=1e-12)
         np.testing.assert_allclose(resm["aelmo_PM25_TOT"], orig["aelmo_PM25_TOT"], rtol=1e-7, atol=1e-12)
+
+    # 2b) Preemption + --auto-resume: a SIGTERM during hour 0 checkpoints restart_hour_0001
+    #     and exits 143; relaunching the identical command resumes at hour 1 and matches
+    #     the uninterrupted run; a third launch is a no-op.
+    class _AlreadySignalled(runner_mod.PreemptionGuard):
+        def __enter__(self):
+            super().__enter__()
+            self.requested = True
+            return self
+
+    auto_dir = tmp_path / "out_auto"
+    auto_cmd = ["--output-dir", str(auto_dir), "--mode", "forward", "--auto-resume", *common_run]
+    real_guard = runner_mod.PreemptionGuard
+    runner_mod.PreemptionGuard = _AlreadySignalled
+    try:
+        with pytest.raises(SystemExit) as exc:
+            runner_mod.main(auto_cmd)
+    finally:
+        runner_mod.PreemptionGuard = real_guard
+    assert exc.value.code == 143
+    assert (auto_dir / "restart_hour_0001.npz").is_file()
+    assert not (auto_dir / "restart_hour_0002.npz").exists()
+    assert not list(auto_dir.glob(".*partial*"))
+    assert json.loads((auto_dir / "run_summary.json").read_text())["status"] == "preempted"
+
+    auto_summary = runner_mod.main(auto_cmd)
+    assert auto_summary["status"] == "complete"
+    assert auto_summary["auto_resumed"] is True
+    assert auto_summary["start_hour"] == 1 and auto_summary["n_hours"] == 1
+    with np.load(fwd_dir / "aconc_aelmo_hour_0001.npz") as orig, np.load(
+        auto_dir / "aconc_aelmo_hour_0001.npz"
+    ) as resm:
+        np.testing.assert_allclose(resm["gas_aconc"], orig["gas_aconc"], rtol=1e-7, atol=1e-12)
+    assert runner_mod.main(auto_cmd)["status"] == "already_complete"
+    shutil.rmtree(auto_dir)
 
     # 3) All 4 sensitivity modes (adjoint, ddm, hddm, hvp) + cross-mode AD consistency checks
     #    - Full coupled AERO7 + inline photolysis verified in adjoint & ddm (1st order)
