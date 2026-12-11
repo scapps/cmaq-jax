@@ -1,0 +1,37 @@
+# Compare the 48 h CMAQ-JAX forward run with EPA CMAQ v6.0 cb6r5_ae7_aq reference output.
+# CPU only. Paths come from the evaluate: section of the parity config, relative to
+# workingDir. --bundle-dir gives exact layer-1 air density for the dry-deposition unit
+# conversion (without it the script falls back to a constant 1.18 kg/m3).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cmaq-jax-12se1-eval
+  namespace: <workspace>
+  labels:
+    kueue.x-k8s.io/queue-name: <local-queue>
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 604800
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: eval
+          image: registry.flamecluster.io/<workspace>/cmaq-jax-image:<tag>
+          workingDir: /workspace/cmaq-jax
+          command: ["cmaq-jax-python"]
+          args:
+            - /opt/cmaq-jax/src/scripts/evaluate_12se1.py
+            - --config
+            - /opt/cmaq-jax/src/configs/12se1_cmaq_v6.0_benchmark_parity.yaml
+            - --bundle-dir
+            - ./data/bundle_12se1_48h
+          env:
+            - name: JAX_PLATFORMS
+              value: cpu
+          resources:
+            requests:
+              cpu: "4"
+              memory: 32Gi                      # GUESS: evaluation peak memory unmeasured
+            limits:
+              memory: 32Gi

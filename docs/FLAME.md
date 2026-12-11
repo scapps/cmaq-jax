@@ -11,6 +11,8 @@ Files referenced here:
 | `k8s/flame/cmaq-jax-12se1-prep-job.yaml` | CPU Job: download + `preprocess_12se1.py` |
 | `k8s/flame/cmaq-jax-12se1-forward-job.yaml` | GPU Job: 48 h forward run with `--auto-resume` |
 | `k8s/flame/cmaq-jax-gpu-tests-job.yaml` | GPU Job: full pytest suite |
+| `k8s/flame/cmaq-jax-12se1-eval-job.yaml` | CPU Job: `evaluate_12se1.py` vs. EPA reference output |
+| [FLAME_RUNBOOK.md](FLAME_RUNBOOK.md) | Copy-paste steps for the full benchmark and comparison |
 
 Items marked **unverified** are not covered by FLAME's public documentation
 (docs.flamecluster.io, read 2026-12-11) and need a check on the cluster.

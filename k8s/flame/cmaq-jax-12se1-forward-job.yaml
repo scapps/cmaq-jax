@@ -57,6 +57,14 @@ spec:
             - "1"
             - --cache-dir
             - /workspace/cmaq-jax/xla_cache
+            # H100 NVL profile from docs/EVALUATION_12SE1.md (28.1 s/h, 11.3 GB peak fp64);
+            # fits GH200 (96 GB) and B200. Remove these four flags on RTX A6000 (48 GB).
+            - --aero-chunk-z
+            - "35"
+            - --phot-chunk-y
+            - "80"
+            - --cld-chunk-y
+            - "80"
           env:
             - name: XLA_PYTHON_CLIENT_PREALLOCATE
               value: "false"
