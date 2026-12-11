@@ -137,6 +137,7 @@ XLA_PYTHON_CLIENT_PREALLOCATE=false python scripts/run_12se1_gpu.py \
    - **Always set `XLA_PYTHON_CLIENT_PREALLOCATE=false`** so JAX allocates VRAM dynamically rather than grabbing 75% up front.
    - **Point `cache_dir` (`--cache-dir`) to fast shared scratch** (e.g., `/scratch/$USER/cmaq_jax_xla_cache`) so subsequent jobs skip XLA cold compilation.
    - **Handle cluster walltime limits cleanly** using `restart_every: 24` and resuming the next job with `--resume-from <out_dir>/restart_hour_0024.npz --start-hour 24`.
+   - **Preemptible or resubmitted jobs:** add `--auto-resume` and resubmit the identical command; the runner continues from the newest `restart_hour_NNNN.npz` in `output_dir`, and on `SIGTERM` it checkpoints the current hour and exits 143. For Kubernetes/Kueue clusters (Drexel FLAME), see [FLAME.md](FLAME.md).
 
 3. **Example Slurm GPU Job Script (`submit_cmaq_jax.slurm`):**
    ```bash
@@ -290,4 +291,5 @@ with np.load("outputs/adj_atlanta_o3/adjoint_sensitivities.npz") as d:
 
 - **[docs/EVALUATION_12SE1.md](EVALUATION_12SE1.md)** — Full 48-hour EPA CMAQ v6.0 `12SE1` parity metrics and AD verification results.
 - **[docs/TECHNICAL_DETAILS.md](TECHNICAL_DETAILS.md)** — `sciproc.F` operator map, Markowitz sparse-LU & implicit AD engineering, exact differences vs. EPA CMAQ v6.0, and CRACMM roadmap.
+- **[FLAME.md](FLAME.md)** — Container image, 12SE1 data download, preemption-safe Kueue Jobs, and GPU test procedure for Drexel FLAME.
 - **[configs/README.md](../configs/README.md)** — Ready-to-use YAML config templates and override conventions.
